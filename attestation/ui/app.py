@@ -3,6 +3,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .. import content as C
+from .. import integrity
 from .base import COL, FONT, clear, label, panel, setup_styles
 
 APP_TITLE = "Система обучения и аттестации персонала"
@@ -24,6 +25,8 @@ class App:
         self.sidebar.pack_propagate(False)
         self.main = tk.Frame(root, bg=COL["bg"])
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if not integrity.bank_intact():
+            db.log("bank_modified", "отпечаток встроенных файлов не совпадает с эталоном")
         self.show_login()
 
     # ---------- вход ----------
@@ -52,26 +55,48 @@ class App:
         var = tk.StringVar()
         combo = ttk.Combobox(p, textvariable=var, values=names, state="readonly", width=34, font=(FONT, 11))
         combo.pack(anchor="w")
+        label(p, "PIN-код (выдаёт комиссия)", 9, color=COL["muted"]).pack(anchor="w", pady=(8, 2))
+        pin = ttk.Entry(p, show="•", width=34, font=(FONT, 11))
+        pin.pack(anchor="w")
+        allow_guest = self.db.get_setting("allow_guest", "1") == "1"
         if not names:
-            label(p, "Список сотрудников пуст — его заполняет комиссия.\nМожно войти как гость.", 9,
+            label(p, "Список сотрудников пуст — его заполняет комиссия.", 9,
                   color=COL["muted"]).pack(anchor="w", pady=(6, 0))
 
-        def enter_employee():
+        def enter_employee(_=None):
             if not var.get():
-                messagebox.showinfo(APP_TITLE, "Выберите себя в списке или войдите как гость.")
+                messagebox.showinfo(APP_TITLE, "Выберите себя в списке.")
                 return
-            self.employee = employees[names.index(var.get())]
+            emp = employees[names.index(var.get())]
+            if not emp.get("pin_hash"):
+                messagebox.showwarning(APP_TITLE, "Вам ещё не назначен PIN-код. Обратитесь к комиссии.")
+                return
+            if not self.db.check_employee_pin(emp["id"], pin.get()):
+                self.db.log("login_employee_failed", employee_id=emp["id"], actor=emp["full_name"])
+                messagebox.showerror(APP_TITLE, "Неверный PIN-код.")
+                return
+            self.employee = emp
             self.role = "employee"
+            self.db.actor = emp["full_name"]
+            self.db.log("login_employee", employee_id=emp["id"])
             self.open_workspace()
 
         def enter_guest():
             self.role = "guest"
+            self.db.actor = "гость"
+            self.db.log("login_guest")
             self.open_workspace()
 
+        pin.bind("<Return>", enter_employee)
         btns = tk.Frame(p, bg=COL["panel"])
         btns.pack(anchor="w", pady=(16, 0))
         ttk.Button(btns, text="Войти", style="Accent.TButton", command=enter_employee).pack(side="left")
-        ttk.Button(btns, text="Войти как гость", command=enter_guest).pack(side="left", padx=8)
+        if allow_guest:
+            ttk.Button(btns, text="Войти как гость", command=enter_guest).pack(side="left", padx=8)
+
+        if not integrity.bank_intact():
+            label(wrap, "Внимание: файлы банка вопросов изменены — официальная аттестация заблокирована.", 11, True,
+                  color=COL["bad"], bg=COL["bg"]).pack(pady=(16, 0))
 
         # комиссия
         outer, p = panel(row, 24)
@@ -98,9 +123,12 @@ class App:
                     return
                 self.db.set_password(pw1.get())
             elif not self.db.check_password(pw1.get()):
+                self.db.log("login_commission_failed", actor="комиссия")
                 messagebox.showerror(APP_TITLE, "Неверный пароль.")
                 return
             self.role = "commission"
+            self.db.actor = "комиссия"
+            self.db.log("login_commission", "пароль задан при первом запуске" if first_run else "")
             self.open_workspace()
 
         pw1.bind("<Return>", enter_commission)
@@ -110,7 +138,7 @@ class App:
     def nav_items(self):
         if self.role == "commission":
             return [("employees", "Сотрудники"), ("attempts", "Аттестации"), ("materials", "Учебные материалы"),
-                    ("bank", "Банк вопросов"), ("settings", "Настройки")]
+                    ("bank", "Банк вопросов"), ("audit", "Журнал действий"), ("settings", "Настройки")]
         items = [("path", "Мой путь")] if self.role == "employee" else []
         return items + [("materials", "Учебные материалы"), ("quiz", "Тест по темам"),
                         ("cards", "Открытые вопросы"), ("trial", "Пробная аттестация")]
@@ -164,6 +192,7 @@ class App:
             "review": commission.ReviewScreen,
             "bank": commission.BankScreen,
             "settings": commission.SettingsScreen,
+            "audit": commission.AuditScreen,
         }
         screens[key](self.main, self, **kwargs)
 
@@ -176,6 +205,7 @@ class App:
         clear(self.main)
         attempt = self.db.attempt(attempt_id)
         emp = self.db.employee(attempt["employee_id"])
+        self.db.actor = f"аттестуемый: {emp['full_name']}"
 
         def done():
             self.exam_active = False

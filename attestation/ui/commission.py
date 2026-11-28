@@ -6,6 +6,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .. import content as C
+from .. import integrity
 from .. import db as D
 from .. import logic as L
 from .. import report
@@ -122,7 +123,7 @@ class EmployeeScreen:
                 ("admissions", "Допуски по группам оборудования"), ("next_attestation", "Срок следующей аттестации")]
         for i, (key, title) in enumerate(rows):
             label(f, title, 10).grid(row=i, column=0, sticky="w", pady=4)
-            e = ttk.Entry(f, width=70, font=(FONT, 11))
+            e = ttk.Entry(f, width=56, font=(FONT, 11))
             e.insert(0, self.emp.get(key) or "")
             e.grid(row=i, column=1, sticky="w", pady=4, padx=10)
             self.fields[key] = e
@@ -132,20 +133,29 @@ class EmployeeScreen:
         ttk.Combobox(f, textvariable=self.level_var, state="readonly", width=40, font=(FONT, 11),
                      values=[f"У{k} — {v}" for k, v in C.LEVEL_NAMES.items()]).grid(row=i, column=1, sticky="w", padx=10)
         label(f, "Заметки", 10).grid(row=i + 1, column=0, sticky="nw", pady=4)
-        self.notes = text_area(f, height=5, width=70)
+        self.notes = text_area(f, height=5, width=62)
         self.notes.grid(row=i + 1, column=1, sticky="w", pady=4, padx=10)
         set_text(self.notes, self.emp.get("notes"))
         self.active_var = tk.BooleanVar(value=bool(self.emp.get("active", 1)))
         ttk.Checkbutton(f, text="Активен (показывается в списке при входе)", variable=self.active_var).grid(
             row=i + 2, column=1, sticky="w", padx=10, pady=4)
+        has_pin = bool(self.emp.get("pin_hash"))
+        label(f, "PIN-код для входа", 10).grid(row=i + 3, column=0, sticky="w", pady=4)
+        pin_row = tk.Frame(f, bg=COL["panel"])
+        pin_row.grid(row=i + 3, column=1, sticky="w", padx=10, pady=4)
+        self.pin = ttk.Entry(pin_row, show="•", width=14, font=(FONT, 11))
+        self.pin.pack(side="left")
+        label(pin_row, "  назначен — оставьте пустым, чтобы не менять" if has_pin else
+              "  не назначен: без PIN сотрудник не сможет войти (4—8 цифр)", 9,
+              color=COL["muted"] if has_pin else COL["warn"]).pack(side="left")
         btns = tk.Frame(f, bg=COL["panel"])
-        btns.grid(row=i + 3, column=1, sticky="w", padx=10, pady=(14, 0))
+        btns.grid(row=i + 4, column=1, sticky="w", padx=10, pady=(14, 0))
         ttk.Button(btns, text="Сохранить", style="Accent.TButton", command=self.save_general).pack(side="left")
         if self.emp["id"]:
             ttk.Button(btns, text="Удалить сотрудника", style="Danger.TButton", command=self.delete).pack(side="left", padx=10)
         label(f, "Уровень и дату присвоения можно задать вручную при вводе сотрудника в систему; "
                  "далее они обновляются автоматически при утверждении протокола аттестации.", 9,
-              color=COL["muted"], wrap=700).grid(row=i + 4, column=1, sticky="w", padx=10, pady=(12, 0))
+              color=COL["muted"], wrap=700).grid(row=i + 5, column=1, sticky="w", padx=10, pady=(12, 0))
 
     def save_general(self):
         name = self.fields["full_name"].get().strip()
@@ -155,13 +165,19 @@ class EmployeeScreen:
         for key in ("level_date", "next_attestation"):
             if not ask_date(self.fields[key], "Сотрудник"):
                 return
+        pin = self.pin.get().strip()
+        if pin and not (pin.isdigit() and 4 <= len(pin) <= 8):
+            messagebox.showwarning("Сотрудник", "PIN-код — от 4 до 8 цифр.")
+            return
         emp = dict(self.emp)
         for key, e in self.fields.items():
             emp[key] = e.get().strip()
         emp["level"] = int(self.level_var.get()[1])
         emp["notes"] = get_text(self.notes)
         emp["active"] = int(self.active_var.get())
-        emp_id = self.db.save_employee(emp)
+        emp_id = self.db.save_employee(emp, reason="вручную в карточке" if self.emp["id"] else "")
+        if pin:
+            self.db.set_employee_pin(emp_id, pin)
         self.app.navigate("employee", emp_id=emp_id)
 
     def delete(self):
@@ -492,7 +508,12 @@ def attempts_list(parent, app, attempts, on_change, height=8):
             app.navigate("review", attempt_id=selected())
 
     def delete():
-        if selected() and messagebox.askyesno("Аттестация", "Удалить запись об аттестации? Это необратимо."):
+        if not selected():
+            return
+        if app.db.attempt(selected())["status"] == D.ST_DONE:
+            messagebox.showwarning("Аттестация", "Аттестацию с утверждённым протоколом удалить нельзя.")
+            return
+        if messagebox.askyesno("Аттестация", "Удалить незавершённую аттестацию? Удаление будет записано в журнал."):
             app.db.delete_attempt(selected())
             on_change()
 
@@ -523,10 +544,18 @@ def start_exam_dialog(app, emp=None):
           9, color=COL["muted"], wrap=460).grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
     def go():
+        if not integrity.bank_intact():
+            messagebox.showerror("Аттестация", "Файлы банка вопросов изменены — официальная аттестация невозможна. "
+                                               "Скачайте программу заново.", parent=win)
+            return
         if not v_emp.get() or not v_tr.get():
             messagebox.showwarning("Аттестация", "Выберите аттестуемого и переход.", parent=win)
             return
         e = employees[names.index(v_emp.get())]
+        if not e.get("pin_hash"):
+            messagebox.showwarning("Аттестация", "Сотруднику не назначен PIN-код: он нужен для подтверждения "
+                                                 "личности. Назначьте его в карточке сотрудника.", parent=win)
+            return
         key = titles[v_tr.get()]
         if C.TRANSITIONS[key]["from"] != e["level"] and not messagebox.askyesno(
                 "Аттестация", f"Текущий уровень сотрудника — У{e['level']}, а выбран переход {v_tr.get()}. Продолжить?",
@@ -582,6 +611,21 @@ class ReviewScreen:
         sf.pack(fill="both", expand=True, padx=24, pady=(0, 16))
         body = sf.inner
 
+        fp = self.data.get("bank_fingerprint")
+        if fp and fp != integrity.bank_fingerprint():
+            o, p = panel(body, 16)
+            o.pack(fill="x", pady=6)
+            label(p, f"Аттестация проводилась по другой версии банка вопросов ({integrity.short(fp)}), "
+                     f"текущая версия — {integrity.short(integrity.bank_fingerprint())}.", 11,
+                  color=COL["warn"], wrap=1000).pack(anchor="w")
+        confirmed = self.data.get("identity_confirmed")
+        o, p = panel(body, 12)
+        o.pack(fill="x", pady=6)
+        label(p, "Личность аттестуемого подтверждена PIN-кодом: " + (
+            ", ".join(t.replace("T", " ") for t in confirmed) if isinstance(confirmed, list) and confirmed
+            else "нет (аттестация начата до введения PIN-кодов)"), 10,
+              color=COL["ok"] if confirmed else COL["warn"], wrap=1000).pack(anchor="w")
+
         if self.attempt["status"] in (D.ST_INTERRUPTED, D.ST_IN_PROGRESS):
             o, p = panel(body, 16)
             o.pack(fill="x", pady=6)
@@ -600,6 +644,7 @@ class ReviewScreen:
 
     def resume(self):
         self.db.update_attempt(self.attempt["id"], status=D.ST_IN_PROGRESS)
+        self.db.log("exam_resumed", employee_id=self.emp["id"], attempt_id=self.attempt["id"])
         self.app.start_official_exam(self.attempt["id"])
 
     # ----- закрытая часть -----
@@ -834,6 +879,7 @@ class ReviewScreen:
         if status == D.ST_INTERRUPTED and self.data.get("open_done"):
             status = D.ST_REVIEW
         self.db.update_attempt(self.attempt["id"], data=self.data, status=status)
+        self.db.log("review_saved", employee_id=self.emp["id"], attempt_id=self.attempt["id"])
         messagebox.showinfo("Протокол", "Сохранено.")
 
     def approve(self):
@@ -864,7 +910,12 @@ class ReviewScreen:
             msg += f"\n\nСотруднику будет присвоен уровень У{self.cfg['to']} с датой {d['date'] or D.today()}."
         if not messagebox.askyesno("Протокол", msg):
             return
+        d["approved_at"] = D.now()
+        d["approved_workstation"] = "{} / {}".format(*integrity.workstation())
         self.db.update_attempt(self.attempt["id"], data=d, status=D.ST_DONE)
+        stored = self.db.attempt(self.attempt["id"])["data"]
+        self.db.log("protocol_approved", f"{C.transition_title(self.attempt['transition'])}: {d['decision']}",
+                    employee_id=self.emp["id"], attempt_id=self.attempt["id"], ref_hash=integrity.data_hash(stored))
         emp = dict(self.emp)
         if promote:
             emp["level"] = self.cfg["to"]
@@ -873,7 +924,7 @@ class ReviewScreen:
                 emp["position"] = "Инженер"
         if d.get("repeat_date"):
             emp["next_attestation"] = d["repeat_date"]
-        self.db.save_employee(emp)
+        self.db.save_employee(emp, reason=f"по протоколу аттестации № {self.attempt['id']}")
         self.app.navigate("review", attempt_id=self.attempt["id"])
 
     def print_protocol(self):
@@ -935,8 +986,11 @@ class SettingsScreen:
     def __init__(self, master, app):
         self.app = app
         page_header(master, "Настройки")
-        o, p = panel(master, 20)
-        o.pack(fill="x", padx=24, pady=6)
+        sf = ScrollFrame(master)
+        sf.pack(fill="both", expand=True, padx=24, pady=(0, 16))
+        body = sf.inner
+        o, p = panel(body, 20)
+        o.pack(fill="x", pady=6)
         label(p, "Пароль комиссии", 13, True).pack(anchor="w", pady=(0, 6))
         g = tk.Frame(p, bg=COL["panel"])
         g.pack(anchor="w")
@@ -957,18 +1011,55 @@ class SettingsScreen:
                 messagebox.showwarning("Пароль", "Пароли не совпадают.")
             else:
                 app.db.set_password(new)
+                app.db.log("password_changed")
                 for e in entries:
                     e.delete(0, "end")
                 messagebox.showinfo("Пароль", "Пароль изменён.")
 
         ttk.Button(p, text="Сменить пароль", command=change).pack(anchor="w", pady=(10, 0))
 
-        o, p = panel(master, 20)
-        o.pack(fill="x", padx=24, pady=6)
+        o, p = panel(body, 20)
+        o.pack(fill="x", pady=6)
+        label(p, "Доступ", 13, True).pack(anchor="w", pady=(0, 6))
+        guest = tk.BooleanVar(value=app.db.get_setting("allow_guest", "1") == "1")
+
+        def toggle_guest():
+            app.db.set_setting("allow_guest", "1" if guest.get() else "0")
+            app.db.log("settings_changed", "вход гостем " + ("разрешён" if guest.get() else "запрещён"))
+
+        ttk.Checkbutton(p, text="Разрешить вход гостем (тренировка без учёта и без входа по PIN)", variable=guest,
+                        command=toggle_guest).pack(anchor="w")
+        label(p, "Сотрудники входят по PIN-коду, который назначается в карточке сотрудника. Перед официальной "
+                 "аттестацией аттестуемый ещё раз вводит свой PIN — так фиксируется, кто именно сдавал.", 9,
+              color=COL["muted"], wrap=1000).pack(anchor="w", pady=(4, 0))
+
+        o, p = panel(body, 20)
+        o.pack(fill="x", pady=6)
         label(p, "Данные", 13, True).pack(anchor="w", pady=(0, 6))
         label(p, f"Файл базы данных: {app.db.path}", 10, wrap=1000).pack(anchor="w")
-        label(p, "Чтобы работать с общей базой с нескольких компьютеров по очереди, задайте путь к файлу в "
-                 "переменной окружения ATTESTATION_DB.", 9, color=COL["muted"], wrap=1000).pack(anchor="w", pady=(2, 8))
+        label(p, "Чтобы результаты со всех компьютеров собирались в одном месте, укажите на каждом компьютере один и "
+                 "тот же файл в общей сетевой папке. Одновременно с базой лучше работать с одного компьютера.", 9,
+              color=COL["muted"], wrap=1000).pack(anchor="w", pady=(2, 8))
+
+        def choose_db():
+            path = filedialog.asksaveasfilename(defaultextension=".db", initialfile="attestation.db",
+                                                confirmoverwrite=False, title="Файл общей базы данных",
+                                                filetypes=[("База данных", "*.db")])
+            if not path:
+                return
+            cfg = D.read_config()
+            cfg["db_path"] = path
+            D.write_config(cfg)
+            app.db.log("settings_changed", f"выбрана база {path} (после перезапуска)")
+            messagebox.showinfo("База данных", "Путь сохранён. Перезапустите программу — она откроет выбранный файл "
+                                               "(если файла нет, он будет создан).")
+
+        def reset_db():
+            cfg = D.read_config()
+            if cfg.pop("db_path", None):
+                D.write_config(cfg)
+                app.db.log("settings_changed", "возврат к базе по умолчанию (после перезапуска)")
+                messagebox.showinfo("База данных", "После перезапуска будет использоваться база по умолчанию.")
 
         def backup():
             path = filedialog.asksaveasfilename(defaultextension=".db",
@@ -978,12 +1069,114 @@ class SettingsScreen:
                 app.db.backup(path)
                 messagebox.showinfo("Резервная копия", f"Сохранено: {path}")
 
-        ttk.Button(p, text="Сделать резервную копию", command=backup).pack(anchor="w")
+        row = tk.Frame(p, bg=COL["panel"])
+        row.pack(anchor="w")
+        ttk.Button(row, text="Выбрать файл базы…", command=choose_db).pack(side="left")
+        ttk.Button(row, text="База по умолчанию", command=reset_db).pack(side="left", padx=8)
+        ttk.Button(row, text="Сделать резервную копию", command=backup).pack(side="left")
 
-        o, p = panel(master, 20)
-        o.pack(fill="x", padx=24, pady=6)
-        label(p, "Содержание", 13, True).pack(anchor="w", pady=(0, 6))
+        o, p = panel(body, 20)
+        o.pack(fill="x", pady=6)
+        label(p, "Банк вопросов", 13, True).pack(anchor="w", pady=(0, 6))
+        intact = integrity.bank_intact()
+        row = tk.Frame(p, bg=COL["panel"])
+        row.pack(anchor="w")
+        label(row, f"Версия (отпечаток): {integrity.short(integrity.bank_fingerprint())}   ", 10).pack(side="left")
+        badge(row, "не изменён" if intact else "ИЗМЕНЁН — аттестация заблокирована", "ok" if intact else "bad").pack(side="left")
         label(p, f"Закрытых вопросов: {len(C.CLOSED)} · открытых вопросов: {len(C.OPEN)} · глав материалов: "
-                 f"{len(C.MATERIALS)}.\nИсточник — документ «Система обучения, уровней и аттестации персонала». "
-                 "При обновлении документа банк пересобирается скриптом tools/extract_docx.py.", 10,
-              wrap=1000).pack(anchor="w")
+                 f"{len(C.MATERIALS)}. Источник — документ «Система обучения, уровней и аттестации персонала».\n"
+                 "Вопросы встроены в программу: в программе нет функции их редактирования, а изменение файлов "
+                 "обнаруживается при запуске. Отпечаток банка печатается в каждом протоколе. Новая версия банка "
+                 "появляется только с новой сборкой программы.", 10, wrap=1000).pack(anchor="w", pady=(6, 0))
+
+
+# ====================== журнал действий ======================
+
+class AuditScreen:
+    def __init__(self, master, app):
+        self.app = app
+        page_header(master, "Журнал действий",
+                    "Кто, когда и с какого компьютера входил, сдавал, проверял и изменял данные. Записи нельзя "
+                    "изменить или удалить в программе; правка базы в обход программы обнаруживается проверкой.")
+        bar = tk.Frame(master, bg=COL["bg"])
+        bar.pack(fill="x", padx=24, pady=(0, 6))
+        self.employees = app.db.employees(active_only=False)
+        self.v_emp = tk.StringVar(value="Все сотрудники")
+        cb = ttk.Combobox(bar, textvariable=self.v_emp, state="readonly", width=26,
+                          values=["Все сотрудники"] + [e["full_name"] for e in self.employees])
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda e: self.fill())
+        self.events = {"Все события": None, "Только аттестации": "exam"}
+        self.events.update({t: k for k, t in D.EVENT_TITLES.items()})
+        self.v_event = tk.StringVar(value="Все события")
+        cb = ttk.Combobox(bar, textvariable=self.v_event, state="readonly", width=28, values=list(self.events))
+        cb.pack(side="left", padx=8)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.fill())
+        ttk.Button(bar, text="Проверить целостность", style="Accent.TButton", command=self.verify).pack(side="right")
+        ttk.Button(bar, text="Экспорт CSV", command=self.export).pack(side="right", padx=8)
+        box, self.tree = make_tree(master, [
+            ("ts", "Дата и время", 142, False), ("who", "Кто", 140, False), ("pc", "Компьютер / пользователь", 130, False),
+            ("emp", "Сотрудник", 150, False), ("ev", "Событие", 180, False), ("det", "Подробности", 183, True)],
+            height=22)
+        box.pack(fill="both", expand=True, padx=24, pady=(0, 4))
+        label(master, "Двойной щелчок по строке — полные сведения о записи.", 9, color=COL["muted"],
+              bg=COL["bg"]).pack(anchor="w", padx=24, pady=(0, 12))
+        self.tree.bind("<Double-1>", self.show_row)
+        self.fill()
+
+    def show_row(self, _=None):
+        sel = self.tree.selection()
+        if sel:
+            r = self.by_iid[sel[0]]
+            messagebox.showinfo("Запись журнала", f"№ {r['id']}\nДата и время: {r['ts'].replace('T', ' ')}\n"
+                                f"Кто: {r['actor']}\nКомпьютер: {r['computer']}\nУчётная запись Windows: {r['win_user']}\n"
+                                f"Сотрудник: {r['employee_name'] or '—'}\n"
+                                f"Событие: {D.EVENT_TITLES.get(r['event'], r['event'])}\nПодробности: {r['details'] or '—'}")
+
+    def rows(self):
+        emp_id = None
+        if self.v_emp.get() != "Все сотрудники":
+            emp_id = next(e["id"] for e in self.employees if e["full_name"] == self.v_emp.get())
+        ev = self.events[self.v_event.get()]
+        rows = self.app.db.audit(employee_id=emp_id, event=None if ev == "exam" else ev)
+        if ev == "exam":
+            rows = [r for r in rows if r["event"].startswith(("exam_", "review_", "protocol_"))]
+        return rows
+
+    def fill(self):
+        self.tree.delete(*self.tree.get_children())
+        self.by_iid = {}
+        for r in self.rows():
+            bad = r["event"].endswith("_failed") or r["event"] in ("bank_modified", "exam_deleted", "employee_deleted")
+            self.by_iid[str(r["id"])] = r
+            self.tree.insert("", "end", iid=str(r["id"]), values=(
+                r["ts"][:16].replace("T", " "), r["actor"], f"{r['computer']} / {r['win_user']}", r["employee_name"],
+                D.EVENT_TITLES.get(r["event"], r["event"]), r["details"]), tags=("bad",) if bad else ())
+
+    def verify(self):
+        problems = self.app.db.verify()
+        self.app.db.log("integrity_check", "нарушений нет" if not problems else f"нарушений: {len(problems)}")
+        if not integrity.bank_intact():
+            problems.insert(0, "Банк вопросов: встроенные файлы изменены.")
+        if not problems:
+            messagebox.showinfo("Проверка целостности", "Нарушений не обнаружено: журнал полный, протоколы и уровни "
+                                                        "сотрудников не изменялись в обход программы, банк вопросов "
+                                                        "не изменён.")
+        else:
+            messagebox.showwarning("Проверка целостности", "Обнаружены нарушения:\n\n" + "\n".join(
+                "• " + p for p in problems[:25]) + (f"\n… и ещё {len(problems) - 25}" if len(problems) > 25 else ""))
+        self.fill()
+
+    def export(self):
+        path = filedialog.asksaveasfilename(defaultextension=".csv", initialfile=f"журнал-{D.today()}.csv",
+                                            filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        import csv
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["№", "Дата и время", "Кто", "Компьютер", "Учётная запись", "Сотрудник", "Событие", "Подробности"])
+            for r in self.rows():
+                w.writerow([r["id"], r["ts"].replace("T", " "), r["actor"], r["computer"], r["win_user"],
+                            r["employee_name"], D.EVENT_TITLES.get(r["event"], r["event"]), r["details"]])
+        messagebox.showinfo("Экспорт", f"Сохранено: {path}")

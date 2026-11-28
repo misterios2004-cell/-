@@ -116,13 +116,34 @@ class ExamRunner:
                          "правильные ответы и эталоны.")
         for line in lines:
             label(p, line, 11, wrap=980).pack(anchor="w", pady=2)
+        self.pin_entry = None
+        if self.official:
+            label(p, "Для подтверждения личности введите свой PIN-код:", 11, True).pack(anchor="w", pady=(16, 4))
+            self.pin_entry = ttk.Entry(p, show="•", width=20, font=(FONT, 12))
+            self.pin_entry.pack(anchor="w")
+            self.pin_entry.bind("<Return>", lambda e: self.start())
+            self.pin_entry.focus_set()
         btns = tk.Frame(p, bg=COL["panel"])
         btns.pack(anchor="w", pady=(16, 0))
         ttk.Button(btns, text="Начать", style="Accent.TButton", command=self.start).pack(side="left")
         if not self.official:
             ttk.Button(btns, text="Отмена", command=lambda: self.app.navigate("trial")).pack(side="left", padx=8)
 
+    def log(self, event, details=""):
+        if self.official:
+            self.app.db.log(event, details, employee_id=self.employee["id"], attempt_id=self.attempt["id"])
+
     def start(self):
+        if self.pin_entry is not None:
+            if not self.app.db.check_employee_pin(self.employee["id"], self.pin_entry.get()):
+                self.log("exam_identity_failed")
+                messagebox.showerror("Аттестация", "Неверный PIN-код. Аттестацию проходит только тот сотрудник, "
+                                                   "на которого она назначена.")
+                return
+            self.data.setdefault("identity_confirmed", []).append(D.now())
+            self.save()
+            self.log("exam_identity")
+            self.pin_entry = None
         if self.data["closed"] and not self.data["closed_done"]:
             self.show_closed()
         else:
@@ -221,6 +242,8 @@ class ExamRunner:
         self._stop_timer()
         self.data["closed_done"] = True
         self.save()
+        cr = L.closed_result(self.data)
+        self.log("exam_closed_done", f"тест: {cr['score']} из {cr['max']}")
         if self.app.role != "commission" and not self.official:
             for item in self.data["closed"]:
                 q = C.CLOSED[item["id"]]
@@ -337,6 +360,9 @@ class ExamRunner:
         self.answer_box = None
         if self.official:
             self.save(status=D.ST_REVIEW, finished=D.now())
+            answered = sum(1 for i in self.data["open"] if self.data["open_answers"].get(i, "").strip())
+            self.log("exam_finished", f"открытая часть: ответов {answered} из {len(self.data['open'])}"
+                     + ("; время истекло" if force else ""))
             if self.on_finish:
                 self.on_finish()
         else:

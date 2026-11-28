@@ -6,6 +6,7 @@
 Результат записывается в attestation/data/bank.json и attestation/data/materials.json.
 Требуется пакет python-docx (только для этого скрипта, приложению он не нужен).
 """
+import hashlib
 import json
 import re
 import sys
@@ -185,6 +186,11 @@ def main(path):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     (OUT_DIR / "bank.json").write_text(json.dumps(bank, ensure_ascii=False, indent=1), encoding="utf-8")
     (OUT_DIR / "materials.json").write_text(json.dumps({"chapters": chapters}, ensure_ascii=False, indent=1), encoding="utf-8")
+    # Эталонный отпечаток: программа сверяет с ним встроенные файлы при запуске
+    h = hashlib.sha256()
+    for name in ("bank.json", "materials.json"):
+        h.update((OUT_DIR / name).read_bytes())
+    (OUT_DIR / "checksums.json").write_text(json.dumps({"fingerprint": h.hexdigest()}, indent=1), encoding="utf-8")
     print(f"Закрытых вопросов: {len(closed)}; открытых наборов: {len(open_sets)}; глав материалов: {len(chapters)}")
 
 

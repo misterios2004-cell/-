@@ -2,6 +2,7 @@
 from html import escape
 
 from . import content as C
+from . import integrity
 from . import logic as L
 
 LETTERS = "абвгде"
@@ -29,6 +30,13 @@ def _v(value):
     return escape(str(value)) if value not in (None, "") else "________"
 
 
+def _identity(data):
+    times = data.get("identity_confirmed")
+    if isinstance(times, list) and times:
+        return escape(", ".join(t.replace("T", " ") for t in times))
+    return "нет"
+
+
 def protocol_html(attempt, employee):
     data = attempt["data"]
     cfg = C.TRANSITIONS[attempt["transition"]]
@@ -37,6 +45,10 @@ def protocol_html(attempt, employee):
          f"<p>Ф. И. О. аттестуемого: <b>{_v(employee['full_name'] if employee else '')}</b></p>",
          f"<p>Текущий уровень: У{cfg['from']} &nbsp;&nbsp; Аттестация на уровень: У{cfg['to']} &nbsp;&nbsp; "
          f"Дата: {_v(data.get('date') or attempt['started'][:10])}</p>",
+         f"<p>Аттестация № {attempt['id']} · версия банка вопросов: {integrity.short(data.get('bank_fingerprint'))} · "
+         f"личность подтверждена PIN-кодом: {_identity(data)}"
+         + (f" · протокол утверждён {escape(data['approved_at'].replace('T', ' '))} "
+            f"({escape(data.get('approved_workstation', ''))})" if data.get("approved_at") else "") + "</p>",
          "<table><tr><th>Часть аттестации</th><th>Максимум</th><th>Набрано</th><th>Результат</th></tr>"]
     for name, mx, got, res in L.parts_summary(data):
         h.append(f"<tr><td>{name}</td><td>{mx}</td><td>{got}</td><td>{escape(res)}</td></tr>")
